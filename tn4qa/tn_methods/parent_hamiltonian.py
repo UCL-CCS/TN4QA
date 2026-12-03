@@ -1,15 +1,28 @@
+"""Parent Hamiltonian of a qubit MPS as a sum of local projectors.
+
+For an MPS |psi> and a block length L, every window of L consecutive sites s .. s+L-1 has a support:
+the span of the states (A_s ... A_{s+L-1})_{ab} over all boundary indices a, b. The window projector
+Pi_s projects onto the orthogonal complement of that support, so Pi_s |psi> = 0 for every s and
+
+    H = sum_s Pi_s  >= 0,   H |psi> = 0
+
+(H is frustration free). Every factor exp(-i t Pi_s) = 1 + (e^{-it} - 1) Pi_s leaves |psi> unchanged,
+which is what makes a block-by-block Trotter circuit of H leave |psi> exactly invariant.
+
+Local index convention of every window matrix: site ``start`` is the most significant bit, i.e. the
+order of ``np.kron`` over the sites ``start, start + 1, ...`` (the same order as ``matrix()`` and
+``MatrixProductState.to_dense_array``). Pauli strings: character i acts on site i.
+"""
+
 from collections import defaultdict
-from itertools import product as iproduct
 from typing import Optional
 
 import numpy as np
 from qiskit import QuantumCircuit, transpile
-from qiskit.circuit.library import CXGate, UnitaryGate
-from qiskit.quantum_info import Operator
-from qiskit.synthesis import TwoQubitBasisDecomposer
+from qiskit.circuit.library import DiagonalGate, UnitaryGate
 
 from tn4qa.mpo import MatrixProductOperator
-from tn4qa.mps import MatrixProductState
+from tn4qa.mps import MatrixProductState, canonicalise_lrp
 
 # ── Pauli matrices ─────────────────────────────────────────────────────────────
 
@@ -20,9 +33,76 @@ _PAULI_MATS = {
     "Y": np.array([[0, -1j], [1j, 0]], dtype=complex),
     "Z": np.array([[1, 0], [0, -1]], dtype=complex),
 }
+_SIGMA = np.array([_PAULI_MATS[p] for p in _PAULI_NAMES])
 
-# Instantiate the KAK decomposer once (uses CX as the entangling gate)
-_KAK_DECOMPOSER = TwoQubitBasisDecomposer(CXGate(), euler_basis="ZYZ")
+
+# ── numpy helpers on [left, right, phys] tensors ───────────────────────────────
+
+
+def _grow(block: np.ndarray, t: np.ndarray) -> np.ndarray:
+    """(l, r, phys...) x (r, r', d) -> (l, r', phys..., d)."""
+    out = np.tensordot(block, t, axes=([1], [0]))  # (l, phys..., r', d)
+    k = block.ndim - 2
+    return out.transpose([0, k + 1] + list(range(1, k + 1)) + [k + 2])
+
+
+def _window_tensor(arrays: list, start: int, length: int) -> np.ndarray:
+    """Contract sites start .. start+length-1 into (chi_left, chi_right, d, ..., d)."""
+    b = arrays[start]
+    for k in range(start + 1, start + length):
+        b = _grow(b, arrays[k])
+    return b
+
+
+def _mps_overlap(a: list, b: list) -> complex:
+    """<a|b> for two MPS given as [left, right, phys] arrays."""
+    env = np.ones((1, 1), dtype=complex)
+    for x, y in zip(a, b):
+        env = np.einsum("ab,acs,bds->cd", env, x.conj(), y)
+    return complex(env[0, 0])
+
+
+def window_rdm(arrays: list, start: int, length: int) -> np.ndarray:
+    """Reduced density matrix of sites start .. start+length-1 of a normalised or unnormalised MPS
+    ([left, right, phys] arrays, any gauge), as a (2^L, 2^L) matrix with site ``start`` the most
+    significant bit, normalised to unit trace."""
+    left = np.ones((1, 1), dtype=complex)
+    for x in arrays[:start]:
+        left = np.einsum("ab,acs,bds->cd", left, x.conj(), x)
+    right = np.ones((1, 1), dtype=complex)
+    for x in reversed(arrays[start + length :]):
+        right = np.einsum("cd,acs,bds->ab", right, x.conj(), x)
+    w = _window_tensor(arrays, start, length)
+    lb, rb = w.shape[:2]
+    m = w.reshape(lb, rb, -1)
+    # rho[s, s'] = sum m[a, b, s] m*[a', b', s'] left[a', a] right[b', b]  (left/right are bra-ket)
+    rho = np.einsum("abs,ABt,Aa,Bb->st", m, m.conj(), left, right)
+    return rho / np.trace(rho)
+
+
+def pauli_expansion(matrix: np.ndarray) -> np.ndarray:
+    """Coefficients c[a_0, ..., a_{L-1}] with matrix = sum c * sigma_{a_0} (x) ... (x) sigma_{a_{L-1}},
+    for a (2^L, 2^L) matrix whose first kron factor is site 0 of the window. a = 0, 1, 2, 3 is I, X,
+    Y, Z. Cost O(L 4^L 4), instead of 4^L dense traces."""
+    L = int(round(np.log2(matrix.shape[0])))
+    x = matrix.reshape([2] * (2 * L))  # (out_0 .. out_{L-1}, in_0 .. in_{L-1})
+    x = x.transpose([a for j in range(L) for a in (j, L + j)]).reshape([4] * L)
+    sig = _SIGMA.transpose(0, 2, 1).reshape(4, 4)  # sig[a, (o, i)] = sigma_a[i, o]
+    for j in range(L):
+        x = np.moveaxis(np.tensordot(sig, x, axes=([1], [j])), 0, j)
+    return x / 2**L
+
+
+def choose_block_size(ranks: list) -> int:
+    """Smallest L with 2^L > chi_left * chi_right for every window of L sites, from the bond
+    dimensions (Schmidt ranks) of an N-site MPS (len(ranks) = N - 1). This guarantees a non-empty
+    null space in every window."""
+    n = len(ranks) + 1
+    bonds = [1] + list(ranks) + [1]
+    L = 1
+    while L < n and any(2**L <= bonds[s] * bonds[s + L] for s in range(n - L + 1)):
+        L += 1
+    return L
 
 
 # ── ParentHamiltonian class ────────────────────────────────────────────────────
@@ -30,80 +110,118 @@ _KAK_DECOMPOSER = TwoQubitBasisDecomposer(CXGate(), euler_basis="ZYZ")
 
 class ParentHamiltonian:
     """
-    Computes and stores the parent Hamiltonian of an MPS.
+    Parent Hamiltonian H = sum_s Pi_s of a qubit MPS (see the module docstring).
 
     Parameters
     ----------
-    mps        : your MPS object
-    block_size : number of contiguous sites per local projector term.
-                 If None (default), the minimum valid block size is chosen
-                 automatically based on bond dimension and physical dimension.
-    tol        : numerical threshold for null-space eigenvalues and
-                 near-zero Pauli coefficients.
-    build_mpo  : if True, also construct an MPO representation.
+    mps         : the MPS (qubits; any gauge, bonds may be padded).
+    block_size  : sites per window. Default: the smallest L with 2^L > chi_left * chi_right on
+                  every window, from the actual Schmidt ranks. A window whose null space is empty
+                  raises ValueError (it would otherwise contribute nothing and leave |psi> a
+                  degenerate ground state).
+    null_tol    : singular values of a window's boundary map below null_tol times the largest are
+                  treated as zero (relative tolerance, applied in canonical gauge).
+    schmidt_tol : Schmidt values below schmidt_tol times the largest on each bond are dropped
+                  before the construction. The default keeps the state exact; a larger value builds
+                  the parent Hamiltonian of a truncated state (see ``truncation_infidelity``), which
+                  can remove near-zero modes caused by negligible Schmidt values.
+    pauli_tol   : Pauli coefficients below this are dropped from ``hamiltonian``.
+    build_mpo   : also build an MPO of the Pauli sum.
 
-    Attributes (populated after construction)
-    ------------------------------------------
-    hamiltonian : dict  {pauli_string : real_coefficient}
-    mpo         : list of numpy arrays (None if build_mpo=False)
-    N           : number of sites
-    d           : physical dimension
-    chi         : bond dimension
-    block_size  : block size actually used
+    Attributes
+    ----------
+    hamiltonian           : {pauli_string: real coefficient}, including the identity string
+    projectors            : [(start, Pi)] with Pi a (2^L, 2^L) Hermitian projector
+    block_size, N, d, chi : window length, number of sites, 2, largest Schmidt rank used
+    schmidt_values        : normalised Schmidt values kept on every bond
+    truncation_infidelity : 1 - |<psi_truncated|psi>|^2 (0 up to rounding when schmidt_tol is tiny)
+    state                 : the (truncated, canonical, normalised) MPS that H is the parent of
+    mpo                   : MPO of the Pauli sum, or None
     """
 
     def __init__(
         self,
         mps: MatrixProductState,
         block_size: Optional[int] = None,
-        tol: float = 1e-10,
+        null_tol: float = 1e-10,
+        schmidt_tol: float = 1e-12,
+        pauli_tol: float = 1e-12,
         build_mpo: bool = False,
     ):
-        self.tol = tol
-        self.N = len(mps.tensors)
+        self.null_tol = null_tol
+        self.schmidt_tol = schmidt_tol
+        self.pauli_tol = pauli_tol
+        original = mps.to_lrp_arrays()
+        self.N = len(original)
+        self.d = original[0].shape[-1]
+        if self.d != 2:
+            raise ValueError(
+                "ParentHamiltonian supports qubit MPS (physical dimension 2) only"
+            )
 
-        # ── intrinsic MPS properties ──────────────────────────────────────────
-        self.d = self._physical_dim(mps)
-        self.chi = self._bond_dim(mps)
+        self._arrays, self.schmidt_values = canonicalise_lrp(original, schmidt_tol)
+        self.schmidt_ranks = [len(s) for s in self.schmidt_values]
+        self.chi = max(self.schmidt_ranks, default=1)
+        norm = abs(_mps_overlap(original, original))
+        self.truncation_infidelity = float(
+            max(0.0, 1 - abs(_mps_overlap(self._arrays, original)) ** 2 / norm)
+        )
+        self.state = MatrixProductState.from_lrp_arrays(self._arrays)
 
-        # ── choose block size ─────────────────────────────────────────────────
-        min_block = self._min_block_size()
-        if block_size is None:
-            self.block_size = min_block
-        else:
-            if block_size < min_block:
-                print(
-                    f"[ParentHamiltonian] Warning: requested block_size="
-                    f"{block_size} may be too small for χ={self.chi}, "
-                    f"d={self.d} (minimum recommended: {min_block}). "
-                    f"Proceeding with requested value."
-                )
-            self.block_size = block_size
-
-        # ── compute ───────────────────────────────────────────────────────────
-        self.hamiltonian = self._build_hamiltonian(mps)
+        self.block_size = (
+            choose_block_size(self.schmidt_ranks)
+            if block_size is None
+            else int(block_size)
+        )
+        if not 1 <= self.block_size <= self.N:
+            raise ValueError(f"block_size must be between 1 and {self.N}")
+        self.projectors = [
+            (s, self._window_projector(s)) for s in range(self.N - self.block_size + 1)
+        ]
+        self.hamiltonian = self._build_hamiltonian()
         self.mpo = self._build_mpo() if build_mpo else None
+
+    # ── construction ───────────────────────────────────────────────────────────
+
+    def _window_projector(self, start: int) -> np.ndarray:
+        L = self.block_size
+        w = _window_tensor(self._arrays, start, L)
+        lb, rb = w.shape[:2]
+        m = w.reshape(
+            lb * rb, 2**L
+        )  # rows: the block states |v_ab> (site start most significant)
+        _, sv, vh = np.linalg.svd(m, full_matrices=True)
+        rank = int((sv > self.null_tol * sv[0]).sum())
+        if rank == 2**L:
+            raise ValueError(
+                f"window [{start}, {start + L - 1}] has an empty null space; increase block_size"
+            )
+        q = vh[:rank].T  # columns: orthonormal basis of the support (kets)
+        return np.eye(2**L, dtype=complex) - q @ q.conj().T
+
+    def _build_hamiltonian(self) -> dict:
+        h = defaultdict(float)
+        L = self.block_size
+        for start, p in self.projectors:
+            c = pauli_expansion(p)
+            for idx in zip(*np.nonzero(np.abs(c) > self.pauli_tol)):
+                local = "".join(_PAULI_NAMES[a] for a in idx)
+                label = "I" * start + local + "I" * (self.N - start - L)
+                h[label] += float(c[idx].real)
+        return {k: v for k, v in h.items() if abs(v) > self.pauli_tol}
 
     # ── public helpers ─────────────────────────────────────────────────────────
 
     def __repr__(self) -> str:
-        n_terms = len(self.hamiltonian)
         return (
-            f"ParentHamiltonian(N={self.N}, d={self.d}, χ={self.chi}, "
-            f"block_size={self.block_size}, terms={n_terms})"
+            f"ParentHamiltonian(N={self.N}, chi={self.chi}, block_size={self.block_size}, "
+            f"windows={len(self.projectors)}, terms={len(self.hamiltonian)})"
         )
 
     def print_hamiltonian(
         self, max_terms: Optional[int] = None, sort_by: str = "weight"
     ) -> None:
-        """
-        Pretty-print the Pauli-string decomposition.
-
-        Parameters
-        ----------
-        max_terms : if set, only the top `max_terms` terms are shown.
-        sort_by   : 'weight' (descending |coeff|) or 'string'.
-        """
+        """Pretty-print the Pauli-string decomposition ('weight' or 'string' order)."""
         items = list(self.hamiltonian.items())
         if sort_by == "weight":
             items.sort(key=lambda x: -abs(x[1]))
@@ -111,7 +229,6 @@ class ParentHamiltonian:
             items.sort(key=lambda x: x[0])
         if max_terms is not None:
             items = items[:max_terms]
-
         width = self.N
         print(f"\n{'Pauli string':<{width + 2}}  Coefficient")
         print("─" * (width + 18))
@@ -120,415 +237,149 @@ class ParentHamiltonian:
         print(f"\n  {len(self.hamiltonian)} terms total")
 
     def matrix(self) -> np.ndarray:
-        """
-        Return the full 2^N × 2^N Hamiltonian matrix (only feasible for small N).
-        """
+        """The full 2^N x 2^N matrix, site 0 the most significant bit (small N only: 12 sites is
+        128 MB as a real matrix). Real if every projector is real."""
         dim = 2**self.N
-        H = np.zeros((dim, dim), dtype=complex)
-        for pstr, w in self.hamiltonian.items():
-            H += w * self._pauli_string_matrix(pstr)
-        return H
+        real = all(np.allclose(p.imag, 0) for _, p in self.projectors)
+        h = np.zeros((dim, dim), dtype=float if real else complex)
+        L = self.block_size
+        for start, p in self.projectors:
+            local = p.real if real else p
+            h += np.kron(
+                np.kron(np.eye(2**start), local), np.eye(2 ** (self.N - start - L))
+            )
+        return h
 
-    # ── public: Trotter circuit methods ────────────────────────────────────────
+    def apply(self, psi: np.ndarray) -> np.ndarray:
+        """H |psi> for a statevector with site 0 the most significant bit."""
+        out = np.zeros_like(psi, dtype=complex)
+        L = self.block_size
+        for start, p in self.projectors:
+            v = psi.reshape(2**start, 2**L, 2 ** (self.N - start - L))
+            out += np.einsum("ij,ajb->aib", p, v).reshape(-1)
+        return out
+
+    # ── diagnostics ────────────────────────────────────────────────────────────
+
+    def residual(self, mps: Optional[MatrixProductState] = None) -> float:
+        """<phi|H|phi> / <phi|phi> = sum_s Tr(Pi_s rho_s) for an MPS phi (default: ``self.state``,
+        for which it is 0 up to rounding). Any N."""
+        arrays = self._arrays if mps is None else mps.to_lrp_arrays()
+        L = self.block_size
+        return float(
+            sum(
+                np.real(np.trace(p @ window_rdm(arrays, s, L)))
+                for s, p in self.projectors
+            )
+        )
+
+    def lowest_eigenvalues(self, k: int = 6, max_sites: int = 12) -> np.ndarray:
+        """The k lowest eigenvalues of H by dense diagonalisation (N <= max_sites; the 12-site
+        default keeps the matrix at or below 128 MB real / 256 MB complex).
+
+        Near-product states give clusters of near-zero eigenvalues, on which Lanczos converges
+        very slowly and a "kernel within a tolerance" is ill-defined; for larger N use DMRG with
+        excited-state projection on the parent MPO."""
+        if self.N > max_sites:
+            raise ValueError(f"dense diagonalisation limited to {max_sites} sites")
+        return np.linalg.eigvalsh(self.matrix())[:k]
+
+    # ── block-by-block Trotter circuits ────────────────────────────────────────
+
+    def block_unitary(self, start: int, t: float, sign: int = -1) -> np.ndarray:
+        """exp(sign * i * t * Pi_start) = 1 + (e^{sign i t} - 1) Pi_start, as a (2^L, 2^L) matrix
+        (site ``start`` the most significant bit). Exact; leaves |psi> unchanged."""
+        if sign not in (-1, 1):
+            raise ValueError("sign must be -1 or +1")
+        p = dict(self.projectors)[start]
+        return np.eye(p.shape[0], dtype=complex) + (np.exp(sign * 1j * t) - 1) * p
+
+    def _partition_layers(self) -> list:
+        """Windows in brickwork order: layer l holds the windows starting at l, l + L, ...
+        (disjoint, so they commute)."""
+        L = self.block_size
+        starts = [s for s, _ in self.projectors]
+        return [[s for s in starts if s % L == layer] for layer in range(L)]
+
+    def _block_gate(self, start: int, t: float, sign: int) -> QuantumCircuit:
+        """exp(sign i t Pi_start) as W . diag(phases) . W^dagger on the window's qubits."""
+        L = self.block_size
+        p = dict(self.projectors)[start]
+        evals, w = np.linalg.eigh(p)
+        ones = evals > 0.5
+        phases = np.where(ones, np.exp(sign * 1j * t), 1.0)
+        qc = QuantumCircuit(L, name=f"exp_Pi_{start}")
+        # Qiskit is little-endian: its first qubit is the least significant bit, and in our window
+        # matrices site `start` is the most significant, so the window's qubits go in reverse.
+        local = list(range(L))[::-1]
+        qc.append(UnitaryGate(w.conj().T, label="W_dag"), local)
+        qc.append(DiagonalGate(list(phases)), local)
+        qc.append(UnitaryGate(w, label="W"), local)
+        return qc
 
     def trotter_circuit(
         self,
         t: float,
-        n_steps: int,
+        n_steps: int = 1,
+        sign: int = -1,
         basis_gates: Optional[list] = None,
-        optimization_level: int = 3,
-        barrier: bool = True,
+        optimization_level: int = 1,
+        barrier: bool = False,
     ) -> QuantumCircuit:
+        """First-order Trotter circuit for exp(sign * i * t * H) (default sign -1: e^{-iHt}).
+
+        One step applies exp(sign i (t / n_steps) Pi_s) for every window, in brickwork order. Each
+        factor is exact and leaves |psi> unchanged, so the circuit leaves |psi> exactly invariant
+        for every t and n_steps; the Trotter error (between overlapping windows) only affects
+        states orthogonal to |psi>. Qubit i of the circuit is site i.
+
+        If ``basis_gates`` is given the circuit is transpiled to it; otherwise it contains one
+        ``UnitaryGate`` W, one ``DiagonalGate`` and one W^dagger per window and step.
         """
-        First-order Trotter circuit for e^{iHt}.
-
-        One Trotter step applies `block_size` layers of gates. Each layer
-        contains disjoint blocks, so terms within a layer commute exactly
-        and contribute zero Trotter error. Trotter error arises only between
-        layers.
-
-        Gates are compiled once per block (for time slice dt = t / n_steps)
-        and reused across all steps.
-
-        Parameters
-        ----------
-        t                 : total evolution time
-        n_steps           : number of Trotter steps
-        basis_gates       : target gate set for the transpiler when block_size > 2
-                            (default: ['cx', 'u']). Ignored for block_size = 2,
-                            which always uses KAK decomposition.
-        optimization_level: Qiskit transpiler optimisation level 0–3
-                            (block_size > 2 only).
-        barrier           : insert barriers between Trotter steps.
-
-        Returns
-        -------
-        QuantumCircuit
-        """
-        dt = t / n_steps
-        layers = self._partition_layers()
-
-        compiled_gates = self._compile_block_gates(
-            dt, layers, basis_gates, optimization_level
+        return self._trotter(
+            t, n_steps, sign, basis_gates, optimization_level, barrier, order=1
         )
-
-        qc = QuantumCircuit(self.N)
-        for _ in range(n_steps):
-            for layer in layers:
-                for qubits in layer:
-                    qc.compose(
-                        compiled_gates[tuple(qubits)], qubits=qubits, inplace=True
-                    )
-            if barrier:
-                qc.barrier()
-
-        # Remove the trailing barrier after the last step
-        if barrier:
-            qc.data.pop()
-
-        return qc
 
     def trotter_circuit_order2(
         self,
         t: float,
-        n_steps: int,
+        n_steps: int = 1,
+        sign: int = -1,
         basis_gates: Optional[list] = None,
-        optimization_level: int = 3,
-        barrier: bool = True,
+        optimization_level: int = 1,
+        barrier: bool = False,
     ) -> QuantumCircuit:
-        """
-        Second-order (Suzuki) Trotter circuit for e^{iHt}.
-
-        Each step applies all block gates forward with dt/2, then in reverse
-        with dt/2, giving O(dt^3) error per step at the cost of doubling the
-        gate count relative to first-order.
-
-        Parameters
-        ----------
-        t                 : total evolution time
-        n_steps           : number of Trotter steps
-        basis_gates       : target gate set (block_size > 2 only)
-        optimization_level: Qiskit transpiler optimisation level (block_size > 2 only)
-        barrier           : insert barriers between Trotter steps.
-
-        Returns
-        -------
-        QuantumCircuit
-        """
-        dt = t / n_steps
-        layers = self._partition_layers()
-
-        compiled_half = self._compile_block_gates(
-            dt / 2, layers, basis_gates, optimization_level
+        """Second-order (symmetric) Trotter circuit for exp(sign i t H): each step applies all
+        window factors for t/(2 n_steps) forwards, then again in reverse. Same invariance as
+        ``trotter_circuit``."""
+        return self._trotter(
+            t, n_steps, sign, basis_gates, optimization_level, barrier, order=2
         )
 
-        all_blocks = [qubits for layer in layers for qubits in layer]
-
+    def _trotter(
+        self, t, n_steps, sign, basis_gates, optimization_level, barrier, order
+    ):
+        if n_steps < 1:
+            raise ValueError("n_steps must be >= 1")
+        L = self.block_size
+        order_starts = [s for layer in self._partition_layers() for s in layer]
+        dt = t / n_steps / order
+        gates = {s: self._block_gate(s, dt, sign) for s in order_starts}
+        seq = order_starts if order == 1 else order_starts + order_starts[::-1]
         qc = QuantumCircuit(self.N)
-        for _ in range(n_steps):
-            for qubits in all_blocks:
-                qc.compose(compiled_half[tuple(qubits)], qubits=qubits, inplace=True)
-            for qubits in reversed(all_blocks):
-                qc.compose(compiled_half[tuple(qubits)], qubits=qubits, inplace=True)
-            if barrier:
+        for step in range(n_steps):
+            for s in seq:
+                qc.compose(gates[s], qubits=list(range(s, s + L)), inplace=True)
+            if barrier and step < n_steps - 1:
                 qc.barrier()
-
-        if barrier:
-            qc.data.pop()
-
+        if basis_gates is not None:
+            qc = transpile(
+                qc, basis_gates=basis_gates, optimization_level=optimization_level
+            )
         return qc
 
-    def block_unitary(self, qubits: list, t: float) -> np.ndarray:
-        """
-        Compute U = exp(i * H_block * t) for a contiguous block of sites.
+    # ── MPO ────────────────────────────────────────────────────────────────────
 
-        Parameters
-        ----------
-        qubits : ordered list of site indices, e.g. [2, 3]
-        t      : time
-
-        Returns
-        -------
-        U : complex numpy array of shape (2^k, 2^k)
-        """
-        k = len(qubits)
-        dim = 2**k
-        H_block = np.zeros((dim, dim), dtype=complex)
-
-        for pstr, coeff in self.hamiltonian.items():
-            local = "".join(pstr[q] for q in qubits)
-            if all(c == "I" for c in local):
-                H_block += coeff * np.eye(dim, dtype=complex)
-            else:
-                H_block += coeff * self._pauli_string_matrix(local)
-
-        eigvals, eigvecs = np.linalg.eigh(H_block)
-        U = eigvecs @ np.diag(np.exp(1j * eigvals * t)) @ eigvecs.conj().T
-        return U
-
-    # ── private: Trotter helpers ───────────────────────────────────────────────
-
-    def _partition_layers(self) -> list:
-        """
-        Partition all contiguous block_size-site blocks into block_size layers
-        of disjoint blocks.
-
-        Layer l contains blocks starting at sites l, l+k, l+2k, ...
-        Terms within a layer act on disjoint qubits and commute exactly.
-
-        Returns
-        -------
-        layers : list of lists of qubit-index lists
-                 e.g. for N=6, block_size=2:
-                   layer 0: [[0,1], [2,3], [4,5]]
-                   layer 1: [[1,2], [3,4]]
-        """
-        k = self.block_size
-        layers = []
-        for l in range(k):
-            layer = []
-            start = l
-            while start + k - 1 < self.N:
-                layer.append(list(range(start, start + k)))
-                start += k
-            if layer:
-                layers.append(layer)
-        return layers
-
-    def _compile_block_gates(
-        self,
-        dt: float,
-        layers: list,
-        basis_gates: Optional[list],
-        optimization_level: int,
-    ) -> dict:
-        """
-        Pre-compile one gate per block for time slice dt.
-
-        Returns
-        -------
-        compiled : dict mapping tuple(qubits) → QuantumCircuit
-        """
-        compiled = {}
-        for layer in layers:
-            for qubits in layer:
-                key = tuple(qubits)
-                U = self.block_unitary(qubits, dt)
-                label = f"U_{''.join(str(q) for q in qubits)}"
-
-                if self.block_size == 2:
-                    qc_gate = _KAK_DECOMPOSER(Operator(U))
-                    qc_gate.name = label
-                else:
-                    qc_gate = QuantumCircuit(self.block_size, name=label)
-                    qc_gate.append(
-                        UnitaryGate(U, label=label), list(range(self.block_size))
-                    )
-                    bg = basis_gates if basis_gates is not None else ["cx", "u"]
-                    qc_gate = transpile(
-                        qc_gate,
-                        basis_gates=bg,
-                        optimization_level=optimization_level,
-                    )
-
-                compiled[key] = qc_gate
-        return compiled
-
-    # ── private: MPS utilities ─────────────────────────────────────────────────
-
-    @staticmethod
-    def _get_dense(tensor) -> np.ndarray:
-        return np.asarray(tensor.to_dense())
-
-    def _physical_dim(self, mps) -> int:
-        """Physical dimension = last index of any tensor."""
-        return mps.tensors[0].dimensions[-1]
-
-    def _bond_dim(self, mps) -> int:
-        """
-        Bond dimension = 'down' index of the top tensor (index 0),
-        which equals the bond connecting sites 0 and 1.
-        Returns 1 for a single-site MPS.
-        """
-        if self.N == 1:
-            return 1
-        # top tensor: (down, physical) → dimensions[0] is the bond
-        return mps.tensors[0].dimensions[0]
-
-    def _min_block_size(self) -> int:
-        """
-        Smallest block size n such that d^n > χ^2,
-        guaranteeing a non-trivial null space in the block RDM.
-        For χ=1 (product state) this is 1.
-        """
-        n = 1
-        while self.d**n <= self.chi**2:
-            n += 1
-        return n
-
-    # ── private: contraction ───────────────────────────────────────────────────
-
-    def _site_to_lrp(self, mps, i: int) -> np.ndarray:
-        """
-        Return site tensor reshaped to (χ_left, χ_right, d),
-        inserting dummy bond axes of size 1 at the open boundaries.
-        """
-        t = self._get_dense(mps.tensors[i])
-        if i == 0:  # (down, phys) → (1, down, phys)
-            t = t[np.newaxis, :]
-        elif i == self.N - 1:  # (up, phys)   → (up, 1, phys)
-            t = t[:, np.newaxis, :]
-        # middle tensors are already (up, down, phys)
-        return t
-
-    def _block_tensor(self, mps, start: int, stop: int) -> np.ndarray:
-        """
-        Contract MPS sites [start..stop] into a single tensor:
-            shape: (χ_L, χ_R, d_start, ..., d_stop)
-        """
-        block = self._site_to_lrp(mps, start)  # (χ_L, χ_R, d)
-
-        for i in range(start + 1, stop + 1):
-            t = self._site_to_lrp(mps, i)  # (χ_L', χ_R', d_i)
-            # contract right bond of block with left bond of t
-            block = np.tensordot(block, t, axes=([1], [0]))
-            # resulting shape: (χ_L, *phys_so_far, χ_R', d_i)
-            # move χ_R' (axis n_phys+1) to position 1
-            n_phys = i - start  # physical axes accumulated so far
-            order = [0, n_phys + 1] + list(range(1, n_phys + 1)) + [n_phys + 2]
-            block = block.transpose(order)
-            # shape now: (χ_L, χ_R', d_start, ..., d_i)
-
-        return block
-
-    def _block_rdm(self, mps, start: int, stop: int) -> np.ndarray:
-        """
-        Reduced density matrix for sites [start..stop], shape (D, D)
-        where D = d^(stop-start+1). Traced over virtual (bond) indices.
-        """
-        block = self._block_tensor(mps, start, stop)
-        chi_L, chi_R = block.shape[0], block.shape[1]
-        D = int(np.prod(block.shape[2:]))
-
-        mat = block.reshape(chi_L * chi_R, D)
-        # Rows of `mat` are the block states |v_ab>, so rho = sum_ab |v_ab><v_ab| = mat^T mat^*.
-        # (mat^dagger mat is its complex conjugate: equal for real MPS, wrong for complex ones.)
-        rho = mat.T @ mat.conj()
-        tr = np.trace(rho)
-        if tr > self.tol:
-            rho /= tr
-        return rho
-
-    # ── private: algebra ───────────────────────────────────────────────────────
-
-    def _null_projector(self, rho: np.ndarray) -> np.ndarray:
-        """
-        Projector onto the null space of rho (eigenvectors with
-        eigenvalue < tol).
-        """
-        eigvals, eigvecs = np.linalg.eigh(rho)
-        null_vecs = eigvecs[:, eigvals < self.tol]
-        if null_vecs.shape[1] == 0:
-            return np.zeros_like(rho)
-        return null_vecs @ null_vecs.conj().T
-
-    def _decompose_paulis(self, matrix: np.ndarray, n_qubits: int) -> dict:
-        """
-        Expand `matrix` in the n-qubit Pauli basis.
-        Returns {pauli_string: coefficient}, dropping near-zero terms.
-        """
-        d = 2**n_qubits
-        coeffs = {}
-        for names in iproduct(_PAULI_NAMES, repeat=n_qubits):
-            label = "".join(names)
-            P = _PAULI_MATS[names[0]]
-            for name in names[1:]:
-                P = np.kron(P, _PAULI_MATS[name])
-            c = np.trace(P @ matrix) / d
-            if abs(c) > self.tol:
-                coeffs[label] = c
-        return coeffs
-
-    @staticmethod
-    def _embed(local_label: str, start: int, N: int) -> str:
-        """Pad a local Pauli string with identities to length N."""
-        n_local = len(local_label)
-        return "I" * start + local_label + "I" * (N - start - n_local)
-
-    def _pauli_string_matrix(self, pstr: str) -> np.ndarray:
-        """Full 2^N matrix for a Pauli string of length N."""
-        mat = _PAULI_MATS[pstr[0]]
-        for p in pstr[1:]:
-            mat = np.kron(mat, _PAULI_MATS[p])
-        return mat
-
-    # ── private: main build ────────────────────────────────────────────────────
-
-    def _build_hamiltonian(self, mps) -> dict:
-        H = defaultdict(complex)
-
-        for start in range(self.N - self.block_size + 1):
-            stop = start + self.block_size - 1
-
-            rho = self._block_rdm(mps, start, stop)
-            proj = self._null_projector(rho)
-
-            if np.allclose(proj, 0, atol=self.tol):
-                print(
-                    f"[ParentHamiltonian] Block [{start},{stop}] has trivial "
-                    f"null space — consider increasing block_size."
-                )
-                continue
-
-            local_paulis = self._decompose_paulis(proj, self.block_size)
-
-            for local_label, coeff in local_paulis.items():
-                global_label = self._embed(local_label, start, self.N)
-                H[global_label] += coeff
-
-        # Drop cancelled terms; Hamiltonian is Hermitian so coefficients are real
-        return {k: v.real for k, v in H.items() if abs(v) > self.tol}
-
-    # ── private: MPO build ─────────────────────────────────────────────────────
-
-    def _build_mpo(self) -> list:
-        """
-        Construct an MPO for the Hamiltonian by summing one MPO layer
-        per Pauli string.  Bond dimension = number of terms.
-
-        Shapes (your convention):
-            site 0   : (χ_down, d, d)
-            site i   : (χ_up, χ_down, d, d)
-            site N-1 : (χ_up, d, d)
-        """
-        terms = list(self.hamiltonian.items())
-        n_terms = len(terms)
-        d = self.d
-        N = self.N
-        mpo = []
-
-        for i in range(N):
-            layers = []
-            for pstr, w in terms:
-                mat = _PAULI_MATS[pstr[i]]
-                if i == 0:
-                    mat = w * mat  # absorb weight into first site
-                layers.append(mat)  # (d, d)
-
-            stack = np.stack(layers, axis=0)  # (n_terms, d, d)
-
-            if i == 0:
-                # (χ_down=n_terms, d, d)
-                mpo.append(stack)
-            elif i == N - 1:
-                # (χ_up=n_terms, d, d)
-                mpo.append(stack)
-            else:
-                # (χ_up=n_terms, χ_down=n_terms, d, d) — diagonal in bond space
-                t = np.zeros((n_terms, n_terms, d, d), dtype=complex)
-                for k in range(n_terms):
-                    t[k, k] = stack[k]
-                mpo.append(t)
-
-        mpo = MatrixProductOperator.from_arrays(mpo)
-        return mpo
+    def _build_mpo(self) -> MatrixProductOperator:
+        """MPO of the Pauli sum, with one bond channel per Pauli string."""
+        return MatrixProductOperator.from_hamiltonian(self.hamiltonian)
