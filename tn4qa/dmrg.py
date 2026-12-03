@@ -180,24 +180,34 @@ class DMRG:
             # print(array.shape)
             arrays.append(array)
 
+        # block2's layout is (left, phys, right). Depending on where the last sweep ended, a
+        # boundary tensor comes back either 2-D or 3-D with a bond of size 1 (after an odd
+        # number of sweeps the last tensor is (left, phys, 1)). Drop that bond explicitly:
+        # flipping the last axis of a 3-D boundary would flip the size-1 bond instead of the
+        # physical index and silently return the boundary site bit-flipped.
         first, last = arrays[0], arrays[-1]
-        # The physical-index flips below assume 2-D boundary tensors, which is what block2
-        # returns; on a 3-D boundary they would flip a bond index instead, silently.
+        if first.ndim == 3:
+            if first.shape[0] != 1:
+                raise ValueError(
+                    f"unexpected first tensor shape {first.shape} from block2"
+                )
+            first = first[0]
+        if last.ndim == 3:
+            if last.shape[2] != 1:
+                raise ValueError(
+                    f"unexpected last tensor shape {last.shape} from block2"
+                )
+            last = last[:, :, 0]
         if first.ndim != 2 or last.ndim != 2:
             raise ValueError(
                 f"unexpected boundary tensor shapes {first.shape}, {last.shape} from block2"
             )
-        # if first.ndim == 3:
-        #     # arrays[0] = first[:, :, 0]
-        #     arrays[0] = first[0, :, :]
-        # if last.ndim == 3:
-        #     # arrays[-1] = last[0, :, :]
-        #     arrays[-1] = last[:, :, 0]
 
-        first[...] = first[::-1, ...]
-        last[...] = last[..., ::-1]
-        for a in arrays[1:-1]:
-            a[...] = a[:, ::-1, :]
+        # block2's basis states are in the opposite order to tn4qa's: flip every physical index.
+        arrays[0] = first[::-1, :].copy()  # (phys, right)
+        arrays[-1] = last[:, ::-1].copy()  # (left, phys)
+        for k in range(1, len(arrays) - 1):
+            arrays[k] = arrays[k][:, ::-1, :].copy()  # (left, phys, right)
 
         mps = MatrixProductState.from_arrays(arrays, shape="upd")
         return mps.canonicalised()

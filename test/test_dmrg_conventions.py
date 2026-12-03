@@ -139,7 +139,7 @@ def test_energy_is_that_of_the_returned_mps():
     direct = np.real(
         mps.compute_expectation_value(MatrixProductOperator.from_hamiltonian(ham))
     )
-    assert energy == pytest.approx(direct, abs=1e-8)
+    assert energy == pytest.approx(direct, abs=1e-10)
     assert dmrg.energy_reported == pytest.approx(energy, rel=1e-2)
     assert len(dmrg.sweep_energies) == len(dmrg.discarded_weights) > 0
 
@@ -182,3 +182,53 @@ def test_explicit_scratch_is_used(tmp_path):
     dmrg = DMRG(_frustrated(), 2, seed=1, scratch=str(tmp_path / "mine"))
     dmrg.run(4)
     assert os.listdir(tmp_path / "mine")
+
+
+def _asymmetric_tfield(n, seed=0):
+    """Frustrated ZZ couplings, a transverse field and random Z fields (no global-flip symmetry,
+    so a single bit-flipped site changes the energy)."""
+    rng = np.random.default_rng(seed)
+    ham = dict(_frustrated(n))
+    for v in range(n):
+        ham[_single(n, v, "X")] = -0.2
+        ham[_single(n, v, "Z")] = float(rng.uniform(-0.3, 0.3))
+    return ham
+
+
+@pytest.mark.parametrize("sweeps", [1, 2, 3, 4, 5])
+@pytest.mark.parametrize("chi", [2, 8])
+def test_well_formed_after_any_number_of_sweeps(sweeps, chi):
+    # After an odd number of sweeps block2 returns the last tensor as (left, phys, 1); flipping
+    # its last axis left that site bit-flipped. The energy of the returned MPS exposes it.
+    n = 16
+    ham = _asymmetric_tfield(n)
+    energy, mps = DMRG(ham, chi, seed=3).run(sweeps)
+    norm = mps.compute_inner_product(mps).real
+    direct = mps.compute_expectation_value(
+        MatrixProductOperator.from_hamiltonian(ham)
+    ).real
+    assert norm == pytest.approx(1, abs=1e-10)
+    assert direct / norm == pytest.approx(energy, abs=1e-10)
+    assert len(mps.bond_dims) == n - 1 and max(mps.bond_dims) <= chi
+
+
+def _run_in_subprocess(seed):
+    energy, mps = DMRG(_frustrated(), 2, seed=seed).run(8)
+    return energy, max(mps.sample_bitstrings(20, seed=0).items(), key=lambda kv: kv[1])[
+        0
+    ]
+
+
+def test_parallel_runs_from_one_directory_do_not_interfere(tmp_path, monkeypatch):
+    import concurrent.futures
+    import multiprocessing
+
+    monkeypatch.chdir(tmp_path)
+    seeds = [1, 2, 3, 4]
+    serial = [_run_in_subprocess(s) for s in seeds]
+    ctx = multiprocessing.get_context("spawn")
+    with concurrent.futures.ProcessPoolExecutor(4, mp_context=ctx) as pool:
+        parallel = list(pool.map(_run_in_subprocess, seeds))
+    for (e1, b1), (e2, b2) in zip(serial, parallel):
+        assert e1 == pytest.approx(e2, abs=1e-10) and b1 == b2
+    assert not os.path.exists(tmp_path / "nodex")
