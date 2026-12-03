@@ -51,11 +51,21 @@ class TEBD:
         self.times = [0.0]
         return
 
-    def _term_mpos(self, dt: float) -> list[MatrixProductOperator]:
+    def _term_mpos(
+        self, dt: float, imaginary: bool = False
+    ) -> list[MatrixProductOperator]:
         """Precompute the per-term Trotter-factor MPOs for a step of size dt.
 
-        exp(-i * w * P * dt) = exp(i * x * P) with x = -w * dt.
+        Real time: exp(-i * w * P * dt) = exp(i * x * P) with x = -w * dt.
+        Imaginary time: exp(-w * P * dt) = cosh(w dt) I - sinh(w dt) P.
         """
+        if imaginary:
+            return [
+                MatrixProductOperator.from_real_pauli_exponential(
+                    p_string, -np.real(weight) * dt
+                )
+                for p_string, weight in self.pauli_terms
+            ]
         return [
             MatrixProductOperator.from_pauli_exponential(
                 p_string, -np.real(weight) * dt
@@ -79,9 +89,11 @@ class TEBD:
         trotter_steps: int,
         order: int = 2,
         callback=None,
+        imaginary: bool = False,
     ) -> MatrixProductState:
         """
-        Evolve the MPS to exp(-i * H * time) |initial> via Trotterisation.
+        Evolve the MPS to exp(-i * H * time) |initial> via Trotterisation, or, with
+        ``imaginary=True``, to exp(-H * time) |initial> / norm (imaginary time, time = tau).
 
         Args:
             time: Total evolution time t.
@@ -90,6 +102,8 @@ class TEBD:
                 (symmetric: half-step forward order, half-step reverse order).
             callback: Optional callable f(step_index, current_time, mps),
                 invoked after every completed Trotter step.
+            imaginary: Evolve in imaginary time. The state is renormalised after every
+                factor, so the result is the normalised exp(-tau H)|initial>.
 
         Returns:
             The evolved MPS (also stored on self.mps).
@@ -99,9 +113,9 @@ class TEBD:
 
         dt = time / trotter_steps
         if order == 1:
-            step_mpos = self._term_mpos(dt)
+            step_mpos = self._term_mpos(dt, imaginary)
         else:
-            half_step_mpos = self._term_mpos(dt / 2)
+            half_step_mpos = self._term_mpos(dt / 2, imaginary)
 
         for step in range(trotter_steps):
             if order == 1:
@@ -114,3 +128,28 @@ class TEBD:
                 callback(step, self.times[-1], self.mps)
 
         return self.mps
+
+
+def imaginary_time_mps(
+    hamiltonian: dict[str, complex],
+    tau: float,
+    max_mps_bond: int = 16,
+    dt: float = 0.02,
+    order: int = 2,
+    initial_mps: MatrixProductState | None = None,
+) -> MatrixProductState:
+    """Normalised exp(-tau H)|+...+> (or |initial>) as an MPS of bond dimension <= max_mps_bond.
+
+    For a diagonal H this is the Gibbs-like state with amplitudes proportional to exp(-tau E(x));
+    a non-commuting term (a transverse field) makes the Trotterisation approximate, with error
+    controlled by ``dt``. Returned in canonical form with bonds equal to the Schmidt ranks.
+    """
+    n = len(next(iter(hamiltonian)))
+    if initial_mps is None:
+        initial_mps = MatrixProductState.equal_superposition_mps(n)
+    if tau == 0:
+        return initial_mps.canonicalised()
+    steps = max(1, int(np.ceil(abs(tau) / dt)))
+    tebd = TEBD(hamiltonian, max_mps_bond, initial_mps)
+    mps = tebd.run(tau, steps, order=order, imaginary=True)
+    return mps.canonicalised()

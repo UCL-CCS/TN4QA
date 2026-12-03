@@ -1888,6 +1888,18 @@ class MatrixProductOperator(TensorNetwork):
         exp_mpo = id_mpo + p_mpo
         return exp_mpo
 
+    @classmethod
+    def from_real_pauli_exponential(
+        cls, pauli_string: str, a: float
+    ) -> "MatrixProductOperator":
+        """exp(a * P) = cosh(a) I + sinh(a) P for a real a (P^2 = I): the non-unitary factor
+        of imaginary-time evolution, exp(-tau * w * P) with a = -tau * w. Bond dimension 2."""
+        id_mpo = MatrixProductOperator.identity_mpo(len(pauli_string))
+        id_mpo.multiply_by_constant(math.cosh(a))
+        p_mpo = MatrixProductOperator.from_pauli_string(pauli_string)
+        p_mpo.multiply_by_constant(math.sinh(a))
+        return id_mpo + p_mpo
+
     def to_sparse_array(self) -> SparseArray:
         """
         Converts MPO to a sparse matrix.
