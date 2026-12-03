@@ -12,6 +12,7 @@ import pytest
 
 from tn4qa.dmrg import DMRG
 from tn4qa.mpo import MatrixProductOperator
+from tn4qa.mps import MatrixProductState
 
 _P = {
     "I": np.eye(2),
@@ -122,6 +123,59 @@ def test_default_scratch_is_private_and_removed(tmp_path, monkeypatch):
     del dmrg
     gc.collect()
     assert not os.path.exists(scratch)
+
+
+def _tfield(n=10, h=0.3):
+    ham = dict(_frustrated(n))
+    for v in range(n):
+        ham[_single(n, v, "X")] = h
+    return ham
+
+
+def test_energy_is_that_of_the_returned_mps():
+    ham = _tfield()
+    dmrg = DMRG(ham, 2, seed=3)
+    energy, mps = dmrg.run(10)
+    direct = np.real(
+        mps.compute_expectation_value(MatrixProductOperator.from_hamiltonian(ham))
+    )
+    assert energy == pytest.approx(direct, abs=1e-8)
+    assert dmrg.energy_reported == pytest.approx(energy, rel=1e-2)
+    assert len(dmrg.sweep_energies) == len(dmrg.discarded_weights) > 0
+
+
+def test_bond_dimensions_are_schmidt_ranks():
+    n = 6
+    fields = [-1.0, 0.7, 0.4, 1.3, -0.2, 0.9]
+    _, product = DMRG(
+        {_single(n, v, "Z"): f for v, f in enumerate(fields)}, 4, seed=1
+    ).run(8)
+    assert product.bond_dims == [1] * (n - 1)
+    _, mps = DMRG(_tfield(), 4, seed=1).run(10)
+    ranks = [len(s) for s in mps.schmidt_values()]
+    assert mps.bond_dims == ranks and max(ranks) > 1
+
+
+def test_canonicalised_keeps_the_state_and_drops_padding():
+    rng = np.random.default_rng(5)
+    n, bits = 6, [0, 1, 1, 0, 1, 0]
+    arrays = []
+    for v, b in enumerate(
+        bits
+    ):  # product state stored with bond 2; the second channel is unreachable
+        t = np.zeros((1 if v == 0 else 2, 1 if v == n - 1 else 2, 2), complex)
+        t[0, 0, b] = 1
+        if 0 < v < n - 1:
+            t[1, 1] = rng.normal(size=2)
+        if v == n - 1:
+            t[1, 0] = rng.normal(size=2)
+        arrays.append(t)
+    padded = MatrixProductState.from_lrp_arrays(arrays)
+    canon = padded.canonicalised()
+    assert padded.bond_dims == [2] * (n - 1) and canon.bond_dims == [1] * (n - 1)
+    ov = canon.compute_inner_product(padded)
+    norm = padded.compute_inner_product(padded)
+    assert abs(ov) ** 2 / abs(norm) == pytest.approx(1)
 
 
 def test_explicit_scratch_is_used(tmp_path):

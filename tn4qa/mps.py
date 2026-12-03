@@ -41,6 +41,40 @@ def _truncate_sv(s: ndarray, max_bond: int, tol: float) -> int:
     return max(1, min(keep, max_bond))
 
 
+def canonicalise_lrp(
+    arrays: List[ndarray], tol: float = 1e-12
+) -> tuple[List[ndarray], List[ndarray]]:
+    """Right-canonical form with every bond cut to its numerical Schmidt rank.
+
+    Args:
+        arrays: Site tensors with indices [left, right, phys], first site first, boundary
+            bonds of size 1.
+        tol: Singular values below ``tol`` times the largest on a bond are dropped. With the
+            default the state is unchanged; a larger value is a deliberate truncation whose
+            infidelity is about the sum of the squared dropped (normalised) Schmidt values.
+
+    Returns:
+        The normalised tensors (orthogonality centre on the first site, all others
+        right-orthonormal) and, for each bond, the normalised Schmidt values that were kept.
+    """
+    t = [np.asarray(a, dtype=complex).copy() for a in arrays]
+    for k in range(len(t) - 1):  # left-to-right QR
+        left, right, d = t[k].shape
+        q, r = np.linalg.qr(t[k].transpose(0, 2, 1).reshape(left * d, right))
+        t[k] = q.reshape(left, d, -1).transpose(0, 2, 1)
+        t[k + 1] = np.einsum("ab,bcd->acd", r, t[k + 1])
+    schmidt: List[ndarray] = [np.ones(1)] * (len(t) - 1)
+    for k in range(len(t) - 1, 0, -1):  # right-to-left truncated SVD
+        left, right, d = t[k].shape
+        u, s, vh = np.linalg.svd(t[k].reshape(left, right * d), full_matrices=False)
+        keep = max(1, int((s > tol * s[0]).sum()))
+        schmidt[k - 1] = s[:keep] / np.linalg.norm(s[:keep])
+        t[k] = vh[:keep].reshape(keep, right, d)
+        t[k - 1] = np.einsum("abd,bc->acd", t[k - 1], u[:, :keep] * s[:keep])
+    t[0] /= np.linalg.norm(t[0])
+    return t, schmidt
+
+
 class MatrixProductState(TensorNetwork):
     def __init__(self, tensors: List[Tensor], shape: str = "udp") -> None:
         """
@@ -1469,6 +1503,39 @@ class MatrixProductState(TensorNetwork):
         mps = copy.deepcopy(self)
         mpdo = mps.form_density_operator()
         return mpdo.partial_trace(sites, matrix)
+
+    def to_lrp_arrays(self) -> List[ndarray]:
+        """Dense site tensors with indices [left, right, phys], boundary bonds of size 1."""
+        mps = copy.deepcopy(self)
+        mps.reshape("udp")
+        arrays = [np.asarray(_as_dense(t.data)) for t in mps.tensors]
+        if self.num_sites == 1:
+            return [arrays[0][None, None, :]]
+        arrays[0] = arrays[0][None, :, :]
+        arrays[-1] = arrays[-1][:, None, :]
+        return arrays
+
+    @classmethod
+    def from_lrp_arrays(cls, arrays: List[ndarray]) -> "MatrixProductState":
+        """Inverse of ``to_lrp_arrays``."""
+        if len(arrays) == 1:
+            return cls.from_arrays([arrays[0][0, 0, :]])
+        a = [arrays[0][0]] + list(arrays[1:-1]) + [arrays[-1][:, 0, :]]
+        return cls.from_arrays(a, shape="udp")
+
+    def canonicalised(self, tol: float = 1e-12) -> "MatrixProductState":
+        """A normalised, right-canonical copy whose bond dimensions equal the Schmidt ranks.
+
+        Stored bonds can exceed the Schmidt rank (block2 pads them, for example), and anything
+        that reads the bond dimension as the entanglement then gets it wrong. See
+        ``canonicalise_lrp`` for ``tol``.
+        """
+        arrays, _ = canonicalise_lrp(self.to_lrp_arrays(), tol)
+        return MatrixProductState.from_lrp_arrays(arrays)
+
+    def schmidt_values(self, tol: float = 1e-12) -> List[ndarray]:
+        """Normalised Schmidt values on every bond (those above ``tol`` times the largest)."""
+        return canonicalise_lrp(self.to_lrp_arrays(), tol)[1]
 
     def normalise(self, value: float = 1.0) -> None:
         """

@@ -146,7 +146,9 @@ class DMRG:
             )
         if not thrds:
             thrds = [1e-12] * len(bond_dims)
-        self.energy = self.driver.dmrg(
+        # block2 reports the energy of the last two-site optimisation, before that step's
+        # truncation; keep it, but return the energy of the MPS that is actually returned.
+        self.energy_reported = self.driver.dmrg(
             self.mpo,
             self.ket,
             n_sweeps=nsweeps,
@@ -156,10 +158,19 @@ class DMRG:
             noise_type=self.noise_type,
             iprint=0,
         )
+        sweep_bond_dims, discarded, sweep_energies = self.driver.get_dmrg_results()
+        self.sweep_bond_dims = [int(b) for b in sweep_bond_dims]
+        self.discarded_weights = [float(w) for w in discarded]
+        self.sweep_energies = [float(np.real(np.ravel(e)[0])) for e in sweep_energies]
+        ket = self.driver.adjust_mps(self.ket, dot=1)[0]
+        norm = self.driver.expectation(ket, self.driver.get_identity_mpo(), ket)
+        self.energy = float(np.real(self.driver.expectation(ket, self.mpo, ket) / norm))
         self.mps = self.ket_to_tn4qa_mps()
         return self.energy, self.mps
 
     def ket_to_tn4qa_mps(self):
+        """The current block2 ket as a tn4qa MPS: normalised, right-canonical, with every bond
+        cut to its Schmidt rank (block2 stores bonds larger than the rank)."""
         ket = self.driver.adjust_mps(self.ket, dot=1)[0]
         pyket = MPSTools.from_block2(ket)
 
@@ -170,6 +181,12 @@ class DMRG:
             arrays.append(array)
 
         first, last = arrays[0], arrays[-1]
+        # The physical-index flips below assume 2-D boundary tensors, which is what block2
+        # returns; on a 3-D boundary they would flip a bond index instead, silently.
+        if first.ndim != 2 or last.ndim != 2:
+            raise ValueError(
+                f"unexpected boundary tensor shapes {first.shape}, {last.shape} from block2"
+            )
         # if first.ndim == 3:
         #     # arrays[0] = first[:, :, 0]
         #     arrays[0] = first[0, :, :]
@@ -183,9 +200,7 @@ class DMRG:
             a[...] = a[:, ::-1, :]
 
         mps = MatrixProductState.from_arrays(arrays, shape="upd")
-        mps.normalise()
-
-        return mps
+        return mps.canonicalised()
 
 
 def get_mps_from_tensors(self, tag, tensors, bond_dim=None, center=0, target=None):
