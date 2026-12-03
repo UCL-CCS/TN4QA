@@ -411,7 +411,9 @@ class ParentHamiltonian:
         D = int(np.prod(block.shape[2:]))
 
         mat = block.reshape(chi_L * chi_R, D)
-        rho = mat.conj().T @ mat
+        # Rows of `mat` are the block states |v_ab>, so rho = sum_ab |v_ab><v_ab| = mat^T mat^*.
+        # (mat^dagger mat is its complex conjugate: equal for real MPS, wrong for complex ones.)
+        rho = mat.T @ mat.conj()
         tr = np.trace(rho)
         if tr > self.tol:
             rho /= tr
