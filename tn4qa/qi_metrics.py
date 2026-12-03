@@ -332,70 +332,101 @@ def get_two_orbital_rdm(
 def get_one_orbital_entropy(
     mps: MatrixProductState, site: int, alpha: float = 1.0
 ) -> float:
-    """Calculate the one orbital entropy.
+    """Calculate the one-orbital Rényi entropy in bits.
 
     Args:
-        mps (MatrixProductState): A matrix product state.
-        site (int): The index of the orbital (1-indexed).
-        alpha (float): The Renyi entropy parameter.
+        mps: A matrix product state.
+        site: The 1-indexed orbital index.
+        alpha: The Rényi entropy parameter (alpha >= 0).
+
     Returns:
-        float: The one orbital entropy.
-
-    Example:
-        >>> mps = MatrixProductState(...)
-        >>> entropy = get_one_orbital_entropy(mps, 1)
-        >>> print(entropy)
+        The one-orbital entropy in bits.
     """
-    rdm1 = get_one_orbital_rdm(mps, site, direct=True, enforce_symmetry=False)
-    # Calculate eigenvalues
-    eigvals = np.linalg.eigvalsh(rdm1)
-    # Calculate entropy
-    if alpha == 1.0:
-        entropy = -np.sum(
-            eigvals * np.log2(eigvals + 1e-12)
-        )  # Add small value to avoid log(0)
-    else:
-        entropy = (1 / (1 - alpha)) * np.log2(np.sum(eigvals**alpha))
+    if alpha < 0:
+        raise ValueError("alpha must be non-negative")
 
-    return entropy
+    rdm1 = get_one_orbital_rdm(mps, site, direct=True, enforce_symmetry=False)
+
+    eigvals = np.linalg.eigvalsh(rdm1)
+
+    # Reject significantly negative eigenvalues; clip roundoff errors.
+    tol = 1e-12
+    if np.any(eigvals < -tol):
+        raise ValueError("The reduced density matrix is not positive semidefinite")
+
+    eigvals = np.clip(eigvals, 0.0, None)
+
+    trace = eigvals.sum()
+    if not np.isfinite(trace) or trace <= 0:
+        raise ValueError("The reduced density matrix has invalid trace")
+
+    # Normalize to account for small numerical errors.
+    eigvals /= trace
+    positive = eigvals[eigvals > 0]
+
+    if alpha == 0.0:
+        return float(np.log2(len(positive)))
+
+    if alpha == 1.0:
+        return float(-np.sum(positive * np.log2(positive)))
+
+    return float(np.log2(np.sum(positive**alpha)) / (1.0 - alpha))
 
 
 def get_two_orbital_entropy(
     mps: MatrixProductState, sites: list[int], alpha: float = 1.0
 ) -> float:
-    """Calculate the two orbital entropy.
+    """Calculate the two-orbital Rényi entropy in bits.
 
     Args:
-        mps (MatrixProductState): A matrix product state.
-        sites (list[int]): A list of two orbital indices (1-indexed).
-        alpha (float): The Renyi entropy parameter.
-    Returns:
-        float: The two orbital entropy.
+        mps: A matrix product state.
+        sites: A list of two 1-indexed orbital indices.
+        alpha: The Rényi entropy parameter (alpha >= 0).
 
-    Example:
-        >>> mps = MatrixProductState(...)
-        >>> entropy = get_two_orbital_entropy(mps, [1, 2])
-        >>> print(entropy)
+    Returns:
+        The two-orbital entropy in bits.
+
+    Raises:
+        ValueError: If the number of distinct sites is not one or two,
+            alpha is negative, or the reduced density matrix is invalid.
     """
-    match n_sites := len(set(sites)):
-        case 1:
-            return get_one_orbital_entropy(mps, sites[0], alpha)
-        case 2:
-            rdm2 = get_two_orbital_rdm(mps, sites, direct=True, enforce_symmetry=False)
-            # Calculate eigenvalues
-            eigvals = np.linalg.eigvalsh(rdm2)
-            # Calculate entropy
-            if alpha == 1.0:
-                entropy = -np.sum(
-                    eigvals * np.log2(eigvals + 1e-12)
-                )  # Add small value to avoid log(0)
-            else:
-                entropy = (1 / (1 - alpha)) * np.log2(np.sum(eigvals**alpha))
-            return entropy
-        case _:
-            raise ValueError(
-                "Incorrect number of sites provided for two orbital entropy %s", n_sites
-            )
+    if alpha < 0:
+        raise ValueError("alpha must be non-negative")
+
+    n_sites = len(set(sites))
+
+    if n_sites == 1:
+        return get_one_orbital_entropy(mps, sites[0], alpha)
+
+    if n_sites != 2:
+        raise ValueError(f"Expected one or two distinct orbital indices, got {n_sites}")
+
+    rdm2 = get_two_orbital_rdm(mps, sites, direct=True, enforce_symmetry=False)
+
+    eigvals = np.linalg.eigvalsh(rdm2)
+
+    # Reject significantly negative eigenvalues; clip roundoff errors.
+    tol = 1e-12
+    if np.any(eigvals < -tol):
+        raise ValueError("The reduced density matrix is not positive semidefinite")
+
+    eigvals = np.clip(eigvals, 0.0, None)
+
+    trace = eigvals.sum()
+    if not np.isfinite(trace) or trace <= 0:
+        raise ValueError("The reduced density matrix has invalid trace")
+
+    # Normalize to account for small numerical errors.
+    eigvals /= trace
+    positive = eigvals[eigvals > 0]
+
+    if alpha == 0.0:
+        return float(np.log2(len(positive)))
+
+    if alpha == 1.0:
+        return float(-np.sum(positive * np.log2(positive)))
+
+    return float(np.log2(np.sum(positive**alpha)) / (1.0 - alpha))
 
 
 def get_mutual_information(mps: MatrixProductState, sites: list[int]) -> float:

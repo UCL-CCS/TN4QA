@@ -370,7 +370,7 @@ def build_qham(scf_obj):
         two_e_coeffs=twos_spin,
         constant_energy=mol_obj.energy_nuc(),
     )
-    qham = fr.JordanWigner(fham.n_modes).encode(fham)
+    qham = fr.JordanWigner(fham.n_modes).encode_naive(fham)
     return {
         k: v.real
         for k, v in sorted(qham.items(), key=lambda item: np.abs(item[1]), reverse=True)

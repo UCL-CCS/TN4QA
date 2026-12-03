@@ -124,13 +124,16 @@ class DMRG:
         arrays = []
         for tensor in pyket.tensors:
             array = np.array(tensor.blocks[0].reduced)
+            # print(array.shape)
             arrays.append(array)
 
         first, last = arrays[0], arrays[-1]
-        if first.ndim == 3:
-            arrays[0] = first[:, :, 0]
-        if last.ndim == 3:
-            arrays[-1] = last[0, :, :]
+        # if first.ndim == 3:
+        #     # arrays[0] = first[:, :, 0]
+        #     arrays[0] = first[0, :, :]
+        # if last.ndim == 3:
+        #     # arrays[-1] = last[0, :, :]
+        #     arrays[-1] = last[:, :, 0]
 
         first[...] = first[::-1, ...]
         last[...] = last[..., ::-1]
