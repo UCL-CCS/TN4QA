@@ -1,10 +1,21 @@
 from __future__ import annotations
 
+import tempfile
+
 import numpy as np
 from pyblock2.algebra.io import MPSTools
 from pyblock2.driver.core import DMRGDriver, SymmetryTypes
 
 from .mps import MatrixProductState
+
+
+def _block2_seed(seed: int) -> int:
+    """Map any non-negative seed to a non-zero 32-bit block2 seed.
+
+    block2's ``Random.rand_seed(0)`` seeds from the clock, so 0 cannot be passed through as is.
+    """
+    s = int(np.random.SeedSequence(seed).generate_state(1, dtype=np.uint32)[0])
+    return s or 1
 
 
 class DMRG:
@@ -13,7 +24,34 @@ class DMRG:
         hamiltonian: dict[str, complex],
         max_mps_bond: int = 16,
         initial_mps: MatrixProductState | None = None,
+        seed: int | None = None,
+        scratch: str | None = None,
+        n_threads: int = 4,
     ) -> DMRG:
+        """DMRG ground state of a Pauli Hamiltonian, run with block2.
+
+        Args:
+            hamiltonian: Pauli strings (character i acts on qubit i) and their coefficients.
+            max_mps_bond: The largest bond dimension used in the sweeps.
+            initial_mps: Optional initial state; a random bond-dimension-2 MPS otherwise.
+            seed: Seed for block2's random number generator, which draws the random initial
+                MPS. If None, one is drawn from numpy's global generator, so ``np.random.seed``
+                makes runs reproducible. The seed used is stored as ``self.seed``.
+            scratch: Directory for block2's files. If None, a fresh temporary directory is
+                used and removed when this object is garbage collected (block2's own default,
+                ``./nodex``, is shared by every run started from the same directory).
+            n_threads: Number of threads block2 uses.
+        """
+        if seed is None:
+            seed = int(np.random.randint(0, 2**31 - 1))
+        if seed < 0:
+            raise ValueError("seed must be non-negative")
+        self.seed = int(seed)
+        if scratch is None:
+            self._scratch_dir = tempfile.TemporaryDirectory(prefix="tn4qa_dmrg_")
+            scratch = self._scratch_dir.name
+        self.scratch = scratch
+        self.n_threads = n_threads
         self.hamiltonian = hamiltonian
         pauli = {
             key: value for key, value in hamiltonian.items() if np.abs(value) > 1e-12
@@ -37,7 +75,9 @@ class DMRG:
         return
 
     def set_driver(self):
-        driver_obj = DMRGDriver(symm_type=SymmetryTypes.SGB, n_threads=4)
+        driver_obj = DMRGDriver(
+            scratch=self.scratch, symm_type=SymmetryTypes.SGB, n_threads=self.n_threads
+        )
         driver_obj.initialize_system(
             n_sites=self.nqubits,
             pauli_mode=True,
@@ -49,6 +89,8 @@ class DMRG:
         return mpo
 
     def set_initial_state(self, initial_mps: MatrixProductState | None):
+        # Everything random in the run (the initial MPS, the noise) comes from block2's generator.
+        self.driver.bw.b.Random.rand_seed(_block2_seed(self.seed))
         if not initial_mps:
             ket = self.driver.get_random_mps(tag="GS", bond_dim=2, nroots=1)
             ket = self.driver.get_random_mps(tag="GS", bond_dim=2, nroots=1)
