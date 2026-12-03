@@ -6,7 +6,6 @@ from functools import reduce
 import ferrmion as fr
 import numpy as np
 import sparse
-from pyscf import ao2mo
 
 
 class PauliTerm(Enum):
@@ -302,6 +301,10 @@ def spinorb_from_spatial_uhf(
 
 
 def build_qham(scf_obj):
+    # pyscf is optional (dev dependency only): import it here so that importing tn4qa,
+    # and anything that pulls in tn4qa.utils, does not require it.
+    from pyscf import ao2mo
+
     C = scf_obj.mo_coeff
     S = scf_obj.get_ovlp()
     hcore = scf_obj.get_hcore()
