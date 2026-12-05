@@ -51,7 +51,16 @@ jobs:
         continue-on-error: true
       - uses: actions/checkout@v4
       - name: Run Pytest
-        run: uv run python -m pytest .
+        env:
+          PYTHONUNBUFFERED: "1"
+        run: |
+          # block2 0.5.3rc18's Linux wheel bundles MKL 2021.4 with only its AVX2 and AVX-512 kernels
+          # (no libmkl_def). On AMD CPUs this MKL selects its generic kernel, cannot load it and calls
+          # exit(2) during collection, so pytest prints nothing. Report the CPU as Intel so that MKL uses
+          # the AVX2 kernel (every GitHub-hosted x86 runner has AVX2); a no-op on Intel runners.
+          printf 'int mkl_serv_intel_cpu_true(void) { return 1; }\n' > /tmp/fakeintel.c
+          gcc -shared -fPIC -O2 -o /tmp/libfakeintel.so /tmp/fakeintel.c
+          LD_PRELOAD=/tmp/libfakeintel.so uv run python -m pytest . -rA
 
   # coverage-python:
   #   runs-on: ubuntu-latest
