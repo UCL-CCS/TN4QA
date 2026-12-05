@@ -184,3 +184,16 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 ### Fixed
 - Removed print from dmrg
 - Resolved failing active space tests
+
+## [0.0.26] - 2026-12-05
+
+### Added
+- `tn4qa.__version__`
+- `seed`, `scratch` and `n_threads` arguments for DMRG
+- Imaginary-time TEBD, single-site reduced states, canonical MPS compression
+
+### Fixed
+- DMRG: returned energy is that of the returned MPS, which is canonical with bonds equal to the Schmidt ranks; boundary-tensor orientation (D1–D7)
+- ParentHamiltonian: Gram matrix for complex MPS, block size from the actual window ranks, kept window projectors, exact block-Trotter circuits (P1–P5)
+- MPS to circuit: canonicalised input, named exception, seeded completions (C3)
+- pyscf imported lazily

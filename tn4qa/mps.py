@@ -41,6 +41,49 @@ def _truncate_sv(s: ndarray, max_bond: int, tol: float) -> int:
     return max(1, min(keep, max_bond))
 
 
+def canonicalise_lrp(
+    arrays: List[ndarray],
+    tol: float = 1e-12,
+    max_bond: int | None = None,
+    normalise: bool = True,
+) -> tuple[List[ndarray], List[ndarray]]:
+    """Right-canonical form with every bond cut to its numerical Schmidt rank.
+
+    Args:
+        arrays: Site tensors with indices [left, right, phys], first site first, boundary
+            bonds of size 1.
+        tol: Singular values below ``tol`` times the largest on a bond are dropped. With the
+            default the state is unchanged; a larger value is a deliberate truncation whose
+            infidelity is about the sum of the squared dropped (normalised) Schmidt values.
+        max_bond: If given, at most this many Schmidt values are kept on each bond (the
+            largest ones; the truncation is done in canonical form, sweep by sweep).
+        normalise: Normalise the result. If False the norm is kept, less the dropped weight.
+
+    Returns:
+        The tensors (orthogonality centre on the first site, all others right-orthonormal)
+        and, for each bond, the normalised Schmidt values that were kept.
+    """
+    t = [np.asarray(a, dtype=complex).copy() for a in arrays]
+    for k in range(len(t) - 1):  # left-to-right QR
+        left, right, d = t[k].shape
+        q, r = np.linalg.qr(t[k].transpose(0, 2, 1).reshape(left * d, right))
+        t[k] = q.reshape(left, d, -1).transpose(0, 2, 1)
+        t[k + 1] = np.einsum("ab,bcd->acd", r, t[k + 1])
+    schmidt: List[ndarray] = [np.ones(1)] * (len(t) - 1)
+    for k in range(len(t) - 1, 0, -1):  # right-to-left truncated SVD
+        left, right, d = t[k].shape
+        u, s, vh = np.linalg.svd(t[k].reshape(left, right * d), full_matrices=False)
+        keep = max(1, int((s > tol * s[0]).sum()))
+        if max_bond is not None:
+            keep = min(keep, max_bond)
+        schmidt[k - 1] = s[:keep] / np.linalg.norm(s[:keep])
+        t[k] = vh[:keep].reshape(keep, right, d)
+        t[k - 1] = np.einsum("abd,bc->acd", t[k - 1], u[:, :keep] * s[:keep])
+    if normalise:
+        t[0] /= np.linalg.norm(t[0])
+    return t, schmidt
+
+
 class MatrixProductState(TensorNetwork):
     def __init__(self, tensors: List[Tensor], shape: str = "udp") -> None:
         """
@@ -1470,6 +1513,60 @@ class MatrixProductState(TensorNetwork):
         mpdo = mps.form_density_operator()
         return mpdo.partial_trace(sites, matrix)
 
+    def to_lrp_arrays(self) -> List[ndarray]:
+        """Dense site tensors with indices [left, right, phys], boundary bonds of size 1."""
+        mps = copy.deepcopy(self)
+        mps.reshape("udp")
+        arrays = [np.asarray(_as_dense(t.data)) for t in mps.tensors]
+        if self.num_sites == 1:
+            return [arrays[0][None, None, :]]
+        arrays[0] = arrays[0][None, :, :]
+        arrays[-1] = arrays[-1][:, None, :]
+        return arrays
+
+    @classmethod
+    def from_lrp_arrays(cls, arrays: List[ndarray]) -> "MatrixProductState":
+        """Inverse of ``to_lrp_arrays``."""
+        if len(arrays) == 1:
+            return cls.from_arrays([arrays[0][0, 0, :]])
+        a = [arrays[0][0]] + list(arrays[1:-1]) + [arrays[-1][:, 0, :]]
+        return cls.from_arrays(a, shape="udp")
+
+    def canonicalised(self, tol: float = 1e-12) -> "MatrixProductState":
+        """A normalised, right-canonical copy whose bond dimensions equal the Schmidt ranks.
+
+        Stored bonds can exceed the Schmidt rank (block2 pads them, for example), and anything
+        that reads the bond dimension as the entanglement then gets it wrong. See
+        ``canonicalise_lrp`` for ``tol``.
+        """
+        arrays, _ = canonicalise_lrp(self.to_lrp_arrays(), tol)
+        return MatrixProductState.from_lrp_arrays(arrays)
+
+    def single_site_rdms(self) -> ndarray:
+        """Reduced density matrix of every site, shape (num_sites, d, d), each of unit trace.
+
+        rho_v[s, s'] is the coefficient of |s><s'|, with the physical index in the order used
+        everywhere in tn4qa (index 0 = |0>). One left and one right sweep of environments.
+        """
+        a = self.to_lrp_arrays()
+        n = len(a)
+        left = [np.ones((1, 1), dtype=complex)]
+        for x in a[:-1]:  # left[k]: bra-ket environment of sites < k
+            left.append(np.einsum("ab,acs,bds->cd", left[-1], x.conj(), x))
+        right = [np.ones((1, 1), dtype=complex)]
+        for x in reversed(a[1:]):  # right[j]: environment of the last j sites
+            right.append(np.einsum("cd,acs,bds->ab", right[-1], x.conj(), x))
+        out = []
+        for k, x in enumerate(a):
+            r = right[n - 1 - k]
+            rho = np.einsum("Aa,Bb,abs,ABt->st", left[k], r, x, x.conj())
+            out.append(rho / np.trace(rho))
+        return np.array(out)
+
+    def schmidt_values(self, tol: float = 1e-12) -> List[ndarray]:
+        """Normalised Schmidt values on every bond (those above ``tol`` times the largest)."""
+        return canonicalise_lrp(self.to_lrp_arrays(), tol)[1]
+
     def normalise(self, value: float = 1.0) -> None:
         """
         Normalise the MPS.
@@ -1761,40 +1858,20 @@ class MatrixProductState(TensorNetwork):
         return V
 
     def compress(self, max_bond: int) -> None:
-        """Special compress method for MPS
-        Args:
-            max_bond: Bond dimension to compress to
+        """Truncate every bond to at most ``max_bond`` (in place), keeping the largest Schmidt
+        values: the MPS is brought to canonical form first, so each truncation is the optimal
+        one for its bond. Numerically zero Schmidt values are dropped as well. The norm is kept,
+        less the discarded weight.
+
+        (Earlier versions truncated with SVDs of the raw, non-canonical tensors, which do not
+        rank the Schmidt components and could discard large ones.)
         """
-        for tidx in range(self.num_sites - 1):
-            t = self.tensors[tidx]
-            original_inds = copy.deepcopy(t.indices)
-            original_next_inds = copy.deepcopy(self.tensors[tidx + 1].indices)
-            bond_name = t.indices[0] if len(t.indices) == 2 else t.indices[1]
-            input_indices = (
-                t.indices[1:]
-                if len(t.indices) == 2
-                else [t.indices[0]] + [t.indices[2]]
-            )
-            output_indices = [bond_name]
-            self.svd(
-                t,
-                input_indices=input_indices,
-                output_indices=output_indices,
-                max_bond=max_bond,
-                new_index_name="TEMP",
-            )
-            self.contract_index(bond_name)
-            reordered_indices = (
-                ["TEMP", original_inds[1]]
-                if len(original_inds) == 2
-                else [original_inds[0], "TEMP", original_inds[2]]
-            )
-            reordered_indices_next = ["TEMP"] + original_next_inds[1:]
-            self.tensors[tidx].reorder_indices(reordered_indices)
-            self.tensors[tidx + 1].reorder_indices(reordered_indices_next)
-            self.tensors[tidx].indices = original_inds
-            self.tensors[tidx + 1].indices = original_next_inds
-        self.update_bond_information()
+        if self.num_sites == 1:
+            return
+        arrays, _ = canonicalise_lrp(
+            self.to_lrp_arrays(), tol=1e-14, max_bond=max_bond, normalise=False
+        )
+        self.__dict__.update(MatrixProductState.from_lrp_arrays(arrays).__dict__)
         return
 
     def update_bond_information(self) -> None:

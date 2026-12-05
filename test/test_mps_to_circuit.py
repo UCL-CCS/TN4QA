@@ -58,3 +58,103 @@ def test_mps_to_circuit_middle_out():
     state_middle_out = get_statevec(qc_middle_out)
 
     assert np.allclose(state_middle_out.data, state_exact)
+
+
+def _fidelity(mps, qc):
+    psi = mps.to_dense_array()
+    phi = get_statevec(qc)
+    return abs(np.vdot(psi, phi)) ** 2 / (
+        np.vdot(psi, psi).real * np.vdot(phi, phi).real
+    )
+
+
+def _random_lrp(n, chi, rng, left=1, right=1):
+    out = []
+    for v in range(n):
+        lb = left if v == 0 else chi
+        rb = right if v == n - 1 else chi
+        out.append(rng.normal(size=(lb, rb, 2)) + 1j * rng.normal(size=(lb, rb, 2)))
+    return out
+
+
+import pytest  # noqa: E402
+
+from tn4qa.tn_methods.mps_to_circuit import UnitaryExtensionError  # noqa: E402, F401
+
+
+@pytest.mark.parametrize("n", [10, 11, 13, 16])
+@pytest.mark.parametrize(
+    "routine", ["bond_dim_2_to_qc_exact", "bond_dim_2_to_qc_middle_out"]
+)
+def test_fidelity_with_the_mps(n, routine):
+    rng = np.random.default_rng(n)
+    mps = MatrixProductState.from_lrp_arrays(_random_lrp(n, 2, rng))
+    mps.normalise()
+    qc = getattr(MPSAnalyticDecomposition(mps, 1, 1.0, seed=0), routine)(mps)
+    assert _fidelity(mps, qc) == pytest.approx(1, abs=1e-10)
+
+
+@pytest.mark.parametrize(
+    "routine", ["bond_dim_2_to_qc_exact", "bond_dim_2_to_qc_middle_out"]
+)
+def test_state_that_factorises_into_pieces(routine):
+    # Two entangled blocks of 6 sites joined by a bond of size 1: the middle-out routine
+    # decomposes each piece about its own middle.
+    rng = np.random.default_rng(1)
+    mps = MatrixProductState.from_lrp_arrays(
+        _random_lrp(6, 2, rng) + _random_lrp(6, 2, rng)
+    )
+    mps.normalise()
+    qc = getattr(MPSAnalyticDecomposition(mps, 1, 1.0, seed=0), routine)(mps)
+    assert _fidelity(mps, qc) == pytest.approx(1, abs=1e-10)
+
+
+@pytest.mark.parametrize(
+    "routine", ["bond_dim_2_to_qc_exact", "bond_dim_2_to_qc_middle_out"]
+)
+def test_padded_product_state(routine):
+    rng = np.random.default_rng(2)
+    n, bits = 7, [0, 1, 1, 0, 1, 0, 1]
+    arrays = []
+    for v, b in enumerate(bits):  # stored bond 2, second channel unreachable
+        t = np.zeros((1 if v == 0 else 2, 1 if v == n - 1 else 2, 2), complex)
+        t[0, 0, b] = 1
+        if 0 < v < n - 1:
+            t[1, 1] = rng.normal(size=2)
+        if v == n - 1:
+            t[1, 0] = rng.normal(size=2)
+        arrays.append(t)
+    mps = MatrixProductState.from_lrp_arrays(arrays)
+    qc = getattr(MPSAnalyticDecomposition(mps, 1, 1.0, seed=0), routine)(mps)
+    assert _fidelity(mps, qc) == pytest.approx(1, abs=1e-10)
+
+
+def test_rank_above_two_is_refused_and_input_is_not_modified():
+    rng = np.random.default_rng(3)
+    mps3 = MatrixProductState.from_lrp_arrays(_random_lrp(6, 3, rng))
+    with pytest.raises(ValueError, match="Schmidt rank"):
+        MPSAnalyticDecomposition(mps3, 1, 1.0).bond_dim_2_to_qc_exact(mps3)
+    mps = MatrixProductState.from_lrp_arrays(_random_lrp(8, 2, rng))
+    before = [t.copy() for t in mps.to_lrp_arrays()]
+    MPSAnalyticDecomposition(mps, 1, 1.0).bond_dim_2_to_qc_middle_out(mps)
+    assert all(np.array_equal(a, b) for a, b in zip(before, mps.to_lrp_arrays()))
+
+
+def test_seed_fixes_the_gate_angles():
+    # Two-site pieces use a random completion of the unitary; the seed makes it reproducible.
+    rng = np.random.default_rng(4)
+    mps = MatrixProductState.from_lrp_arrays(
+        _random_lrp(2, 2, rng) + _random_lrp(2, 2, rng) + _random_lrp(2, 2, rng)
+    )
+    mps.normalise()
+
+    def angles(seed):
+        from qiskit import transpile
+
+        qc = MPSAnalyticDecomposition(mps, 1, 1.0, seed=seed).bond_dim_2_to_qc_exact(
+            mps
+        )
+        qc = transpile(qc, basis_gates=["rx", "ry", "rz", "cx"], optimization_level=0)
+        return [float(p) for inst in qc.data for p in inst.operation.params]
+
+    assert angles(7) == angles(7)

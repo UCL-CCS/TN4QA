@@ -256,11 +256,19 @@ class MPSOptimiser:
         return self.qc
 
 
+class UnitaryExtensionError(ValueError):
+    """A site tensor is not an isometry in the gauge the decomposition expects."""
+
+
 class MPSAnalyticDecomposition:
     """A class to analytically decompose MPS as quantum circuits"""
 
     def __init__(
-        self, mps: MatrixProductState, max_layers: int, target_fidelity: float
+        self,
+        mps: MatrixProductState,
+        max_layers: int,
+        target_fidelity: float,
+        seed: int | None = None,
     ):
         """Constructor
 
@@ -268,7 +276,10 @@ class MPSAnalyticDecomposition:
             mps: The MPS to map to a quantum circuit
             max_layers: The maximum number of allowed staircase circuit layers
             target_fidelity: The target fidelity between the quantum circuit and the MPS
+            seed: Seed for the random completions of two-site unitaries. The prepared state
+                does not depend on it, but the gate angles do.
         """
+        self.rng = np.random.default_rng(seed)
         self.mps = mps
         self.num_sites = self.mps.num_sites
         self.max_layers = max_layers
@@ -333,8 +344,11 @@ class MPSAnalyticDecomposition:
 
         before_uni = copy.deepcopy(unitary)
         unitary, _ = polar(unitary)
-        after_uni = copy.deepcopy(unitary)
-        assert np.allclose(before_uni - after_uni, 0.0)
+        if not np.allclose(before_uni - unitary, 0.0):
+            raise UnitaryExtensionError(
+                "site tensor is not an isometry in the expected gauge "
+                f"(max deviation {np.max(np.abs(before_uni - unitary)):.2e})"
+            )
 
         return unitary
 
@@ -343,7 +357,7 @@ class MPSAnalyticDecomposition:
     ) -> QuantumCircuit:
         """Map a bond dimension 2 MPS to a quantum circuit exactly"""
 
-        mps = bond_dim_2_mps
+        mps = _canonical_bond_dim_2(bond_dim_2_mps)
         mps.move_orthogonality_centre(1)
 
         mps_dims = [mps.tensors[idx].dimensions[0] for idx in range(1, mps.num_sites)]
@@ -423,7 +437,9 @@ class MPSAnalyticDecomposition:
                 vec = sub_mps.to_dense_array()
                 u = np.zeros((4, 4), dtype=np.complex128)
                 u[:, 0] = vec
-                u[:, 1:] = np.random.randn(4, 3) + 1j * np.random.randn(4, 3)
+                u[:, 1:] = self.rng.standard_normal(
+                    (4, 3)
+                ) + 1j * self.rng.standard_normal((4, 3))
                 Q, _ = np.linalg.qr(u)
                 phase = np.vdot(vec, Q[:, 0])
                 Q[:, 0] *= phase / abs(phase)
@@ -483,7 +499,7 @@ class MPSAnalyticDecomposition:
     ) -> QuantumCircuit:
         """Map a bond dimension 2 MPS to a quantum circuit
         Gates are applied from the middle and move outwards"""
-        mps = bond_dim_2_mps
+        mps = _canonical_bond_dim_2(bond_dim_2_mps)
         n = mps.num_sites
         # Define middle site for even and odd n
         if n % 2 == 0:
@@ -550,10 +566,11 @@ class MPSAnalyticDecomposition:
         qidxs = []
         for sub_mps in separate_mps:
             n = sub_mps.num_sites
-            if n % 2 == 0:
-                mps.move_orthogonality_centre(int(n // 2))
-            else:
-                mps.move_orthogonality_centre(int(n // 2 + 1))
+            if n > 1:  # each piece is decomposed about its own middle
+                if n % 2 == 0:
+                    sub_mps.move_orthogonality_centre(int(n // 2))
+                else:
+                    sub_mps.move_orthogonality_centre(int(n // 2 + 1))
             # single-site: just make a single-qubit unitary mapping |0> -> v
             if n == 1:
                 v = sub_mps.tensors[0].to_dense().reshape((2,))
@@ -726,6 +743,21 @@ class MPSAnalyticDecomposition:
             self.fidelity = new_fidelity
             self.num_layers += 1
         return self.qc
+
+
+def _canonical_bond_dim_2(mps: MatrixProductState) -> MatrixProductState:
+    """A canonical copy whose bonds are the Schmidt ranks, so that pieces are split where the
+    state factorises (not where a stored bond happens to have size 1) and the caller's MPS is
+    left untouched. Refuses a state whose Schmidt rank exceeds 2."""
+    if mps.num_sites == 1:
+        return copy.deepcopy(mps)
+    canon = mps.canonicalised()
+    if max(canon.bond_dims) > 2:
+        raise ValueError(
+            f"MPS has Schmidt rank {max(canon.bond_dims)} > 2; the analytic "
+            "decomposition handles bond dimension 2 only"
+        )
+    return canon
 
 
 class MPStoCircuit:

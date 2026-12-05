@@ -85,15 +85,17 @@ class TimeEvolvedQSCI(QuantumAlgorithm):
 
     def create_reference_circuit(self) -> QuantumCircuit:
         """Create a circuit to prepare the reference state"""
-        if self.reference_state.bond_dimension == 1:
+        if self.reference_state.bond_dimension >= 1:
+            self.reference_state.compress(2)
+            self.reference_state.normalise()
             mpstocirc = MPSAnalyticDecomposition(self.reference_state, 1, 1.0)
             qc = mpstocirc.bond_dim_2_to_qc_exact(self.reference_state)
-        else:
-            # if self.reference_state.bond_dimension > 4:
-            #     self.reference_state.compress(4)
-            self.reference_state.compress(2)
-            mpstocirc = MPSAnalyticDecomposition(self.reference_state, 1, 1.0)
-            qc = mpstocirc.mps_to_qc_via_ttn(self.reference_state, 2)
+        # else:
+        # if self.reference_state.bond_dimension > 4:
+        #     self.reference_state.compress(4)
+        # self.reference_state.compress(2)
+        # mpstocirc = MPSAnalyticDecomposition(self.reference_state, 1, 1.0)
+        # qc = mpstocirc.mps_to_qc_via_ttn(self.reference_state, 2)
         return qc
 
     def perform_time_evolution(self, duration: float) -> QuantumCircuit:
